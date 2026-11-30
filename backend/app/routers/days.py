@@ -11,7 +11,6 @@ from ..auth import CurrentUser, current_user, get_user_settings
 from ..firebase import user_ref
 from ..models import Chapter, ChooseIn, DayPlan, MissedIn, NewChapterIn, Option, SomethingElseIn
 from ..notifications import clear_reminder, rebuild_reminders
-from ..path import current_timeline
 from ..patience import remove_task
 from ..timeutil import local_dt, minutes_between, new_id, now_iso, tz
 
@@ -144,12 +143,12 @@ def _load(uid: str, day: str) -> DayPlan:
     return plan
 
 
-def _something_else(title: str, minutes: int) -> Option:
+def _something_else(title: str, minutes: int, default: str = "Something else") -> Option:
     title = title.strip()
     return Option(
         id=new_id(),
         kind="other",
-        title=title or "Something else",
+        title=title or default,
         detail="Your own path." if title else "Something that wasn't on the plan.",
         durationMinutes=minutes,
     )
@@ -169,22 +168,25 @@ def choose_something_else(day: str, chapter_id: str, body: SomethingElseIn, user
 
 @router.post("/{day}/chapters")
 def add_chapter(day: str, body: NewChapterIn, user: CurrentUser = Depends(current_user)):
-    """A chapter of your own between two others (the + on the timeline). It only has
-    "Something else", and it's taken right away."""
-    if body.end <= body.start:
-        raise HTTPException(400, "The chapter has to end after it starts.")
+    """Something came up (the + on the timeline): another task, or anything that comes up,
+    during a chapter. It runs from when it came up until that chapter ends, and is taken
+    right away."""
     settings = get_user_settings(user)
     plan = _load(user.uid, day)
-    valid = {t.id for t in plan.timelines}
-    opt = _something_else(body.title, minutes_between(body.start, body.end))
+    original = _find(plan, body.interruptsId)
+    start = max(body.start, original.start)
+    if start >= original.end:
+        raise HTTPException(400, f"“{original.title}” is already over by then.")
+    opt = _something_else(body.title, minutes_between(start, original.end), default="Something came up")
     ch = Chapter(
         id=new_id(),
-        start=body.start,
-        end=body.end,
+        start=start,
+        end=original.end,
         title=opt.title,
         source="custom",
         options=[opt],
-        timelineId=(body.timelineId if body.timelineId in valid else current_timeline(plan)) if valid else None,
+        timelineId=original.timelineId,
+        interruptsId=original.id,
     )
     plan.chapters.append(ch)
     return {**_take(user.uid, settings, day, plan, ch, opt, body.addToCalendar), "chapterId": ch.id, "optionId": opt.id}

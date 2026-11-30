@@ -45,6 +45,7 @@ export interface Chapter {
   scheduledCalendarId?: string | null
   timelineId?: string | null
   activityId?: string | null
+  interruptsId?: string | null // "Something came up": the chapter it interrupted (it ends with it)
   missed?: boolean
   options: Option[]
   chosenOptionId: string | null

@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'reac
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, type Taken } from '../lib/api'
 import { useAuth } from '../lib/auth'
-import { addDays, fmtTime, hmToMin, isoDate, minToHm, nowHM, prettyDate } from '../lib/dates'
+import { addDays, fmtTime, isoDate, nowHM, prettyDate } from '../lib/dates'
 import { SourceTag, KindBadge, StorylineLegend, SwitchTag, TimelineBadge, calendarNote, optionColor } from '../components/Adventure'
 import TimelineMap from '../components/TimelineMap'
 import RevisePanel from '../components/RevisePanel'
@@ -22,17 +22,16 @@ const CAL_MSG: Record<string, string> = {
   skipped: 'Chosen.',
 }
 
-/** Default times for a chapter added between `prev` and `next` (the + on the timeline). */
-function slotTimes(prev?: Chapter, next?: Chapter): { start: string; end: string } {
-  const LEN = 30
-  if (prev && next) {
-    const s = hmToMin(prev.end)
-    const gap = hmToMin(next.start) - s
-    return { start: prev.end, end: minToHm(s + (gap >= 5 ? Math.min(gap, 60) : LEN)) }
-  }
-  if (next) return { start: minToHm(hmToMin(next.start) - LEN), end: next.start }
-  if (prev) return { start: prev.end, end: minToHm(hmToMin(prev.end) + LEN) }
-  return { start: '09:00', end: '09:30' }
+/**
+ * What a + between `prev` and `next` interrupts: whichever of them is happening right now,
+ * else the chapter above it (the first chapter, for the + at the top). It came up now if
+ * that chapter is under way, otherwise when the chapter starts.
+ */
+function cameUp(prev: Chapter | undefined, next: Chapter | undefined, now: string | null): { during: Chapter; start: string } | null {
+  const running = [prev, next].find((c) => c && now && c.start <= now && now < c.end)
+  const during = running ?? prev ?? next
+  if (!during) return null
+  return { during, start: running && now ? now : during.start }
 }
 
 export default function Today() {
@@ -130,10 +129,9 @@ export default function Today() {
   }
   // "Something else": always there, whatever the plan offers.
   const somethingElse = (c: Chapter) => setPending({ target: { kind: 'other', chapter: c }, phase: phaseOf(c) })
-  const addChapter = (prev?: Chapter, next?: Chapter) => {
-    const { start, end } = slotTimes(prev, next)
-    setPending({ target: { kind: 'new', start, end }, phase: isPastDay || (isToday && end <= now) ? 'after' : 'before' })
-  }
+  // Something came up: it runs from now (or when that chapter starts) until the chapter ends.
+  const addCameUp = (slot: { during: Chapter; start: string }) =>
+    setPending({ target: { kind: 'came_up', ...slot }, phase: isPastDay || (isToday && slot.during.end <= now) ? 'after' : 'before' })
 
   const taskEntry = (c: Chapter) => patience?.entries.find((e) => e.id === `task_${date}_${c.id}`)
   // Started (or finished) tasks you haven't said how they went yet.
@@ -164,7 +162,7 @@ export default function Today() {
         const res =
           target.kind === 'other'
             ? await api.somethingElse(date, target.chapter.id, r.title)
-            : await api.addChapter(date, { start: r.start, end: r.end, title: r.title, timelineId: here?.id ?? null })
+            : await api.addChapter(date, { interruptsId: target.during.id, start: r.start, title: r.title })
         taken(res, plan?.currentTimelineId)
         at = { chapterId: res.chapterId, optionId: res.optionId }
       } finally {
@@ -179,18 +177,21 @@ export default function Today() {
     }
   }
 
-  // The + that shows above and below each chapter when you hover near it.
+  // The + that shows above and below each chapter when you hover near it: something came up.
   const insertSlot = (prev?: Chapter, next?: Chapter) => {
-    const { start } = slotTimes(prev, next)
+    const slot = cameUp(prev, next, isToday ? now : null)
+    if (!slot) return null
+    const label = `Something came up during “${slot.during.title}” · until ${fmtTime(slot.during.end)}`
     return (
       <li className="tl-insert">
-        <button className="tl-add" onClick={() => addChapter(prev, next)} disabled={busy !== null} aria-label={`Add a chapter at ${fmtTime(start)}`}>
+        <button className="tl-add" onClick={() => addCameUp(slot)} disabled={busy !== null} aria-label={label}>
           +
         </button>
-        <span className="tl-add-hint">Add a chapter · {fmtTime(start)}</span>
+        <span className="tl-add-hint">{label}</span>
       </li>
     )
   }
+  const interrupted = (c: Chapter) => (c.interruptsId ? plan?.chapters.find((x) => x.id === c.interruptsId) : undefined)
 
   const setMissed = async (c: Chapter, missed: boolean) => {
     setBusy(c.id)
@@ -361,7 +362,7 @@ export default function Today() {
                 <Fragment key={c.id}>
                 {insertSlot(chapters[i - 1], c)}
                 <li
-                  className={`tl-item${isActive ? ' active' : ''}${isPast ? ' past' : ''}${chosen ? ' done' : ''}${missed && !isOpen ? ' missed' : ''}`}
+                  className={`tl-item${c.interruptsId ? ' came-up' : ''}${isActive ? ' active' : ''}${isPast ? ' past' : ''}${chosen ? ' done' : ''}${missed && !isOpen ? ' missed' : ''}`}
                   style={chosen ? ({ '--c': optionColor(chosen, plan.storylines) } as CSSProperties) : undefined}
                 >
                   <div className="tl-marker" />
@@ -374,6 +375,7 @@ export default function Today() {
                       <h3>
                         {c.title}
                         <SourceTag chapter={c} />
+                        {interrupted(c) && <span className="tag came-up-tag">↳ came up during {interrupted(c)!.title}</span>}
                         {otherTimeline && <TimelineBadge timeline={otherTimeline} />}
                       </h3>
                       {isActive && !chosen && <span className="now-pill">{isToday && c.start <= now ? 'Now' : 'Up next'}</span>}
@@ -495,7 +497,7 @@ export default function Today() {
         const same = target.kind === 'option' && entry?.optionId === target.option.id
         return (
           <PatienceCheckIn
-            key={`${target.kind}-${target.kind === 'new' ? target.start : target.chapter.id}-${phase}`}
+            key={`${target.kind}-${target.kind === 'came_up' ? target.during.id : target.chapter.id}-${phase}`}
             phase={phase}
             date={date}
             target={target}

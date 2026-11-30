@@ -78,6 +78,8 @@ class Chapter(BaseModel):
     # The same activity on different timelines shares an activityId (e.g. "event:<id>",
     # "meal:lunch", "chem-study"), so doing it on one timeline counts on all of them.
     activityId: str | None = None
+    # "Something came up": the chapter this interrupted. It runs until that one ends.
+    interruptsId: str | None = None
 
 
 class Timeline(BaseModel):
@@ -153,12 +155,12 @@ class SomethingElseIn(BaseModel):
 
 
 class NewChapterIn(BaseModel):
-    """A chapter of your own between two others (the + on the timeline), taken right away."""
+    """Something came up (the + on the timeline): another task, taken right away, that
+    interrupts a chapter and ends when that chapter ends."""
 
-    start: str = Field(pattern=HHMM)
-    end: str = Field(pattern=HHMM)
+    interruptsId: str
+    start: str = Field(pattern=HHMM)  # when it came up (kept inside the chapter it interrupts)
     title: str = Field(default="", max_length=120)
-    timelineId: str | None = None  # None = the timeline you're on
     addToCalendar: bool = True
 
 

@@ -3435,3 +3435,18 @@ button.tmap-opt:hover:not(:disabled) {
     grid-column: 2;
   }
 }
+
+/* ---------- something came up: nested under the chapter it interrupted ---------- */
+.tl-item.came-up .tl-body {
+  margin-left: 22px;
+  border-style: dashed;
+}
+.came-up-tag {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: color-mix(in srgb, var(--accent) 80%, var(--text));
+  font-weight: 500;
+}
+.came-up-end {
+  flex: 2 1 200px;
+  padding-bottom: 10px;
+}

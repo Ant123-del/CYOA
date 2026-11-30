@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../lib/api'
-import { hmToMin, isoDate } from '../lib/dates'
+import { fmtTime, hmToMin, isoDate } from '../lib/dates'
 import {
   WITHDRAWAL_PEAK,
   curveText,
@@ -131,19 +131,21 @@ export function WithdrawalDial({ value, onChange }: { value: number; onChange: (
   )
 }
 
-/** What a check-in is for: a path in a chapter, "Something else" in one, or a new chapter. */
+/**
+ * What a check-in is for: a path in a chapter, "Something else" in one, or something that
+ * came up during a chapter (the + on the timeline) - it runs until that chapter ends.
+ */
 export type CheckInTarget =
   | { kind: 'option'; chapter: Chapter; option: Option }
   | { kind: 'other'; chapter: Chapter }
-  | { kind: 'new'; start: string; end: string }
+  | { kind: 'came_up'; during: Chapter; start: string }
 
 export interface CheckInResult {
   amount: number // your estimate (the server applies the withdrawals)
   minutes: number | null
   withdrawal: number
-  title: string // "Something else" / a new chapter: what it is ('' if you didn't say)
-  start: string // a new chapter's times
-  end: string
+  title: string // "Something else" / what came up ('' if you didn't say)
+  start: string // when it came up
 }
 
 /**
@@ -179,8 +181,7 @@ export function PatienceCheckIn({
   const [error, setError] = useState<string | null>(null)
   const [title, setTitle] = useState('')
   const [askedTitle, setAskedTitle] = useState('') // the title the default was worked out for
-  const [start, setStart] = useState(target.kind === 'new' ? target.start : '')
-  const [end, setEnd] = useState(target.kind === 'new' ? target.end : '')
+  const [start, setStart] = useState(target.kind === 'came_up' ? target.start : '')
   // Withdrawal carries over from your last check-in today, since it doesn't change by the task.
   const [withdrawal, setWithdrawal] = useState(() => {
     if (initialWithdrawal != null) return initialWithdrawal
@@ -188,8 +189,11 @@ export function PatienceCheckIn({
     return patience?.entries.find((e) => e.date === today && e.withdrawal != null)?.withdrawal ?? 0
   })
 
-  const span = target.kind === 'new' && start && end ? hmToMin(end) - hmToMin(start) : null
-  const badTimes = target.kind === 'new' && (span == null || span <= 0)
+  // Something that came up ends when the chapter it interrupted does.
+  const during = target.kind === 'came_up' ? target.during : null
+  const span = during && start ? hmToMin(during.end) - hmToMin(start) : null
+  const tooEarly = Boolean(during && start && start < during.start)
+  const badTimes = Boolean(during) && (span == null || span <= 0 || tooEarly)
 
   // What it is changes the default (your history for it), so ask again once they pause typing.
   useEffect(() => {
@@ -197,9 +201,9 @@ export function PatienceCheckIn({
     return () => clearTimeout(t)
   }, [title])
 
-  const chapterId = target.kind === 'new' ? '' : target.chapter.id
+  const chapterId = target.kind === 'came_up' ? '' : target.chapter.id
   const optionId = target.kind === 'option' ? target.option.id : ''
-  const newMinutes = target.kind === 'new' && span != null && span > 0 ? span : null
+  const newMinutes = during && span != null && span > 0 ? span : null
   useEffect(() => {
     let live = true
     api
@@ -231,7 +235,7 @@ export function PatienceCheckIn({
     setBusy(true)
     setError(null)
     try {
-      await onConfirm({ amount, minutes, withdrawal, title: title.trim(), start, end })
+      await onConfirm({ amount, minutes, withdrawal, title: title.trim(), start })
     } catch (e) {
       setError((e as Error).message)
       setBusy(false)
@@ -239,7 +243,7 @@ export function PatienceCheckIn({
   }
 
   const name =
-    target.kind === 'option' ? target.option.title : title.trim() || (target.kind === 'new' ? 'A chapter of your own' : 'Something else')
+    target.kind === 'option' ? target.option.title : title.trim() || (target.kind === 'came_up' ? 'Something came up' : 'Something else')
   return (
     <div className="modal-backdrop" onClick={onCancel}>
       <div className="modal patience-checkin" onClick={(e) => e.stopPropagation()}>
@@ -247,34 +251,45 @@ export function PatienceCheckIn({
           <span className="muted small">
             {phase === 'before' ? 'Before you start' : 'How did it go'}: {name}
             {target.kind === 'other' && <> · in “{target.chapter.title}”</>}
+            {during && <> · during “{during.title}”</>}
           </span>
           {patience && <Balance amount={patience.balance} interest={patience.interestPerHour} />}
         </div>
         {custom && (
           <label>
             <span>
-              {target.kind === 'new' ? 'What are you going to do?' : 'Something else - what is it?'} <span className="muted small">(optional)</span>
+              {during ? 'What came up?' : 'Something else - what is it?'} <span className="muted small">(optional)</span>
             </span>
             <input
               autoFocus
-              placeholder={phase === 'before' ? 'e.g. Call a friend, go for a walk' : 'What did you do instead?'}
+              placeholder={
+                during
+                  ? 'e.g. Another task, a call, an errand'
+                  : phase === 'before'
+                    ? 'e.g. Call a friend, go for a walk'
+                    : 'What did you do instead?'
+              }
               value={title}
               maxLength={120}
               onChange={(e) => setTitle(e.target.value)}
             />
           </label>
         )}
-        {target.kind === 'new' && (
+        {during && (
           <div className="new-chapter-times">
             <label>
-              From
-              <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
+              It came up at
+              <input type="time" value={start} min={during.start} max={during.end} onChange={(e) => setStart(e.target.value)} />
             </label>
-            <label>
-              To
-              <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
-            </label>
-            {badTimes && <span className="absorption small">It has to end after it starts.</span>}
+            <span className="muted small came-up-end">
+              It ends when “{during.title}” ends, at <b>{fmtTime(during.end)}</b>
+              {span != null && span > 0 && <> ({span} min)</>}.
+            </span>
+            {badTimes && (
+              <span className="absorption small">
+                {tooEarly ? `“${during.title}” starts at ${fmtTime(during.start)}.` : `“${during.title}” is over by then.`}
+              </span>
+            )}
           </div>
         )}
         <WithdrawalDial value={withdrawal} onChange={setWithdrawal} />
@@ -283,7 +298,7 @@ export function PatienceCheckIn({
         {!s && !error && <p className="muted">Working out your default…</p>}
         {s && (
           <>
-            {s.profile && target.kind !== 'new' && (
+            {s.profile && !during && (
               <label className="minutes-field">
                 {phase === 'before' ? 'For how long?' : 'How long did it take?'}
                 <span className="minutes-input">

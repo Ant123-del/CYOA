@@ -91,8 +91,8 @@ export const api = {
   /** Take "Something else" in a chapter (what it is is optional). */
   somethingElse: (date: string, chapterId: string, title: string) =>
     request<Taken>('POST', `/api/days/${date}/chapters/${chapterId}/other`, { title }),
-  /** A chapter of your own (the + between chapters), taken right away. */
-  addChapter: (date: string, body: { start: string; end: string; title: string; timelineId?: string | null }) =>
+  /** Something came up during a chapter (the + on the timeline): runs until that chapter ends. */
+  addChapter: (date: string, body: { interruptsId: string; start: string; title: string }) =>
     request<Taken>('POST', `/api/days/${date}/chapters`, body),
 
   planDay: (body: {
