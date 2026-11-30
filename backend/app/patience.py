@@ -17,6 +17,13 @@ have a tight one.
 Tasks get a check-in before (how much will this cost or give you?) and after (how much
 did it?). The default is the average of your past scores for that activity.
 
+Withdrawals: how much patience you feel you're getting follows the same negative parabola.
+At the peak you feel fine; on either side of it (not enough yet, or past it and wearing
+off) you're in withdrawal. Each check-in asks where you are (-1..1, 0 = the peak), and that
+bends your estimate exponentially: at the peak gains get a slight boost and costs are a bit
+less than you guessed; the deeper the withdrawal, the less gains give and the more costs
+take. Your raw estimates are what get averaged, so the default isn't bent twice.
+
 The balance can go negative. Debt keeps compounding at `patienceInterestPerHour` % an
 hour until it's paid back with emission.
 
@@ -31,6 +38,7 @@ moves by the difference.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -61,6 +69,11 @@ SLEEP_PER_HOUR = 5.0
 SLEEP_DEBT_PER_HOUR = 10.0
 FALLBACK_TASK = -2.0  # an unknown task, before there's any history to average
 PARABOLA_FLOOR = 3  # never lose more than 3x the peak on one want/need
+# Withdrawals (keep in step with frontend/src/lib/patience.tsx). Within WITHDRAWAL_PEAK of the
+# peak you're fine (gains x1.2, costs x0.84 at the very top); at full withdrawal gains give
+# x0.2 and costs take x5.
+WITHDRAWAL_PEAK = 0.1
+WITHDRAWAL_RATE = 1.8
 
 # Built-in wants & needs for chapters the planner makes.
 NEEDS: dict[str, TagPatience] = {
@@ -92,6 +105,18 @@ def parabola(profile: TagPatience, minutes: float | None) -> float:
     else:
         value = peak * (1 - ((m - ideal) / width) ** 2)  # accustomed to the luxury
     return round(max(value, -PARABOLA_FLOOR * abs(peak)), 1)
+
+
+def withdrawal_factor(amount: float, withdrawal: float | None) -> float:
+    """What withdrawals multiply an estimate by (gains shrink and costs grow, exponentially)."""
+    if withdrawal is None:
+        return 1.0
+    x = WITHDRAWAL_RATE * (min(1.0, abs(withdrawal)) - WITHDRAWAL_PEAK)
+    return math.exp(-x) if amount >= 0 else math.exp(x)
+
+
+def with_withdrawal(amount: float, withdrawal: float | None) -> float:
+    return round(amount * withdrawal_factor(amount, withdrawal), 1)
 
 
 # ---------- transactions ----------
@@ -295,10 +320,15 @@ def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
 
+def _need(chapter: Chapter, option: Option) -> str | None:
+    """A meal / break chapter - unless you're doing something else with it."""
+    return chapter.source if chapter.source in NEEDS and option.kind != "other" else None
+
+
 def activity_key(chapter: Chapter, option: Option) -> str:
     """What counts as "the same activity" when averaging past scores."""
-    if chapter.source in NEEDS:
-        return chapter.source
+    if need := _need(chapter, option):
+        return need
     if len(option.goalIds) == 1:
         return f"goal:{option.goalIds[0]}"
     return f"title:{_norm(option.title)}"
@@ -328,7 +358,8 @@ def suggest(uid: str, settings: UserSettings, chapter: Chapter, option: Option, 
     configured = [settings.patienceTags[t] for t in tags if t in settings.patienceTags]
     base = {"minutes": minutes, "label": option.title, "tags": tags}
 
-    curves = [p for p in configured if p.mode == "parabola"] or ([NEEDS[chapter.source]] if chapter.source in NEEDS else [])
+    need = _need(chapter, option)
+    curves = [p for p in configured if p.mode == "parabola"] or ([NEEDS[need]] if need else [])
     if curves:
         value = sum(parabola(p, minutes) for p in curves) / len(curves)
         return PatienceSuggestion(amount=round(value, 1), basis="tag" if configured else "need", profile=curves[0], **base)
@@ -351,10 +382,20 @@ def suggest(uid: str, settings: UserSettings, chapter: Chapter, option: Option, 
 
 
 def record_task(
-    uid: str, settings: UserSettings, plan: DayPlan, chapter: Chapter, option: Option, phase: str, amount: float, minutes: int | None
+    uid: str,
+    settings: UserSettings,
+    plan: DayPlan,
+    chapter: Chapter,
+    option: Option,
+    phase: str,
+    amount: float,
+    minutes: int | None,
+    withdrawal: float | None = None,
 ) -> None:
     """Before: what you expect it to cost / give (counts right away). After: what it
-    actually did (replaces the expectation)."""
+    actually did (replaces the expectation). `amount` is your estimate; what's recorded is
+    that estimate through your withdrawals (the after check-in keeps the before's level
+    unless you change it)."""
     eid = f"task_{plan.date}_{chapter.id}"
     tags = _task_tags(uid, option)
 
@@ -375,10 +416,12 @@ def record_task(
             "actual": None,
             "settled": False,
         }
+        level = withdrawal if withdrawal is not None else old.get("withdrawal") if same_option else None
+        data.update(estimate=amount, withdrawal=level, amount=with_withdrawal(amount, level))
         if phase == "before":
-            data.update(expected=amount, amount=amount)
+            data.update(expected=amount)
         else:
-            data.update(actual=amount, amount=amount, settled=True)
+            data.update(actual=amount, settled=True)
         ctx.put(eid, data)
 
     _transact(uid, settings, mutate)
@@ -391,12 +434,27 @@ def remove_task(uid: str, settings: UserSettings, date: str, chapter_id: str) ->
         _transact(uid, settings, lambda ctx: ctx.delete(eid))
 
 
-def log_entry(uid: str, settings: UserSettings, label: str, amount: float, tags: list[str], minutes: int | None) -> None:
+def log_entry(
+    uid: str, settings: UserSettings, label: str, amount: float, tags: list[str], minutes: int | None, withdrawal: float | None = None
+) -> None:
     """Something you did that wasn't a planned chapter (a snack, a walk, an hour of TV)."""
     eid = new_id()
 
     def mutate(ctx: _Ctx):
-        ctx.put(eid, {"at": to_iso(ctx.now), "date": ctx.today, "amount": amount, "source": "log", "label": label, "tags": tags, "minutes": minutes})
+        ctx.put(
+            eid,
+            {
+                "at": to_iso(ctx.now),
+                "date": ctx.today,
+                "amount": with_withdrawal(amount, withdrawal),
+                "estimate": amount,
+                "withdrawal": withdrawal,
+                "source": "log",
+                "label": label,
+                "tags": tags,
+                "minutes": minutes,
+            },
+        )
 
     _transact(uid, settings, mutate)
 

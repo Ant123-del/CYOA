@@ -1,6 +1,7 @@
 export type GoalStatus = 'backlog' | 'todo' | 'doing' | 'done'
 export type Priority = 'high' | 'medium' | 'low'
-export type OptionKind = 'yes' | 'yes_and' | 'no' | 'no_and' | 'route'
+/** other = "Something else": the person's own path, added when they take it. */
+export type OptionKind = 'yes' | 'yes_and' | 'no' | 'no_and' | 'route' | 'other'
 export type ChapterSource = 'calendar' | 'goal' | 'custom' | 'meal' | 'break'
 
 export interface Goal {
@@ -195,6 +196,7 @@ export const KIND_LABEL: Record<OptionKind, string> = {
   no: 'No',
   no_and: 'No, and…',
   route: 'Route',
+  other: 'Something else',
 }
 
 export interface MemoryNote {
@@ -273,8 +275,10 @@ export interface PatienceEntry {
   chapterId: string | null
   optionId: string | null
   minutes: number | null
-  expected: number | null
-  actual: number | null
+  expected: number | null // tasks: what you said before (not bent by withdrawals)
+  actual: number | null // tasks: what you said after
+  estimate?: number | null // what you said this one was; `amount` is it after withdrawals
+  withdrawal?: number | null // -1..1: which side of the peak you were on, and how far
   settled: boolean
   count: number | null
 }

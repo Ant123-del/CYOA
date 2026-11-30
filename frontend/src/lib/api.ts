@@ -21,6 +21,14 @@ import type {
 
 const BASE = import.meta.env.VITE_API_URL ?? ''
 
+/** A path that was just taken: the saved plan, its calendar status, and where it is. */
+export interface Taken {
+  plan: DayPlan
+  calendar: string
+  chapterId: string
+  optionId: string
+}
+
 export class ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -80,6 +88,12 @@ export const api = {
     request<{ plan: DayPlan; reply: string; applied: number }>('POST', '/api/ai/revise', { date, feedback, timelineId, rewrite }),
   resetChoice: (date: string, chapterId: string) =>
     request<DayPlan>('POST', `/api/days/${date}/chapters/${chapterId}/reset`),
+  /** Take "Something else" in a chapter (what it is is optional). */
+  somethingElse: (date: string, chapterId: string, title: string) =>
+    request<Taken>('POST', `/api/days/${date}/chapters/${chapterId}/other`, { title }),
+  /** A chapter of your own (the + between chapters), taken right away. */
+  addChapter: (date: string, body: { start: string; end: string; title: string; timelineId?: string | null }) =>
+    request<Taken>('POST', `/api/days/${date}/chapters`, body),
 
   planDay: (body: {
     date: string
@@ -125,14 +139,25 @@ export const api = {
 
   patience: () => request<PatienceSummary>('GET', '/api/patience'),
   patienceOpen: () => request<PatienceSummary>('POST', '/api/patience/open'),
-  patienceSuggest: (date: string, chapterId: string, optionId: string, minutes?: number | null) =>
-    request<PatienceSuggestion>(
-      'GET',
-      `/api/patience/suggest?date=${date}&chapterId=${chapterId}&optionId=${optionId}${minutes != null ? `&minutes=${minutes}` : ''}`,
-    ),
-  patienceTask: (body: { date: string; chapterId: string; optionId: string; phase: 'before' | 'after'; amount: number; minutes?: number | null }) =>
-    request<PatienceSummary>('POST', '/api/patience/tasks', body),
-  patienceLog: (body: { label: string; amount: number; tags?: string[]; minutes?: number | null }) =>
+  /** Without an optionId it's for "Something else" (in chapterId, or a new chapter). */
+  patienceSuggest: (date: string, q: { chapterId?: string; optionId?: string; title?: string; minutes?: number | null }) => {
+    const p = new URLSearchParams({ date })
+    if (q.chapterId) p.set('chapterId', q.chapterId)
+    if (q.optionId) p.set('optionId', q.optionId)
+    if (q.title) p.set('title', q.title)
+    if (q.minutes != null) p.set('minutes', String(q.minutes))
+    return request<PatienceSuggestion>('GET', `/api/patience/suggest?${p}`)
+  },
+  patienceTask: (body: {
+    date: string
+    chapterId: string
+    optionId: string
+    phase: 'before' | 'after'
+    amount: number // your estimate; the server bends it by your withdrawals
+    minutes?: number | null
+    withdrawal?: number | null
+  }) => request<PatienceSummary>('POST', '/api/patience/tasks', body),
+  patienceLog: (body: { label: string; amount: number; tags?: string[]; minutes?: number | null; withdrawal?: number | null }) =>
     request<PatienceSummary>('POST', '/api/patience/log', body),
   patienceDelete: (id: string) => request<PatienceSummary>('DELETE', `/api/patience/entries/${id}`),
   setPatienceTags: (tags: Record<string, TagPatience>) => request<Record<string, TagPatience>>('PUT', '/api/patience/tags', tags),

@@ -6,6 +6,7 @@ export const KIND_COLOR: Record<string, string> = {
   yes_and: 'var(--yes-and)',
   no: 'var(--no)',
   no_and: 'var(--no-and)',
+  other: 'var(--muted)',
 }
 
 export function optionColor(o: Option, storylines: Storyline[]): string {

@@ -70,3 +70,38 @@ export function fmtPoints(n: number): string {
   const r = Math.round(n * 10) / 10
   return r > 0 ? `+${r}` : `${r}`
 }
+
+// ---------- withdrawals (same as app/patience.py - keep them in step) ----------
+
+/**
+ * How much patience you feel you're getting follows a negative parabola. At the peak you
+ * feel fine; either side of it (not enough yet, or past it and wearing off) is withdrawal.
+ * `w` is -1..1: 0 = the peak, the sign says which side. Withdrawals bend every estimate
+ * exponentially: near the peak gains get a slight boost and costs are a bit less; the
+ * deeper you go, the less gains give and the more costs take.
+ */
+export const WITHDRAWAL_PEAK = 0.1 // within this of the peak you're fine
+export const WITHDRAWAL_RATE = 1.8
+
+export function withdrawalFactor(amount: number, w: number | null | undefined): number {
+  if (w == null) return 1
+  const x = WITHDRAWAL_RATE * (Math.min(1, Math.abs(w)) - WITHDRAWAL_PEAK)
+  return amount >= 0 ? Math.exp(-x) : Math.exp(x)
+}
+
+/** Your estimate after withdrawals (rounded like the server). */
+export function withWithdrawal(amount: number, w: number | null | undefined): number {
+  return Math.round(amount * withdrawalFactor(amount, w) * 10) / 10
+}
+
+/** "Feeling fine", "Mild withdrawal", ... */
+export function withdrawalWord(w: number): string {
+  const a = Math.abs(w)
+  if (a <= WITHDRAWAL_PEAK) return 'Feeling fine'
+  if (a < 0.35) return 'Mild withdrawal'
+  if (a < 0.7) return 'In withdrawal'
+  return 'Deep withdrawal'
+}
+
+/** "×1.2" */
+export const fmtFactor = (f: number) => `×${f >= 10 ? Math.round(f) : Math.round(f * 100) / 100}`

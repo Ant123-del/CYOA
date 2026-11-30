@@ -62,3 +62,15 @@ export function pastTimeToIso(hm: string, now: Date = new Date()): string {
 export function toLocalInput(d: Date): string {
   return `${isoDate(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
+
+/** "09:30" -> 570 */
+export const hmToMin = (hm: string) => {
+  const [h, m] = hm.split(':').map(Number)
+  return h * 60 + m
+}
+
+/** 570 -> "09:30" (kept within the day) */
+export const minToHm = (n: number) => {
+  const c = Math.max(0, Math.min(23 * 60 + 59, Math.round(n)))
+  return `${String(Math.floor(c / 60)).padStart(2, '0')}:${String(c % 60).padStart(2, '0')}`
+}

@@ -13,10 +13,12 @@ export default function TimelineMap({
   plan,
   busy,
   onChoose,
+  onSomethingElse,
 }: {
   plan: DayPlan
   busy?: string | null
   onChoose?: (chapter: Chapter, optionId: string) => void
+  onSomethingElse?: (chapter: Chapter) => void
 }) {
   const timelines = plan.timelines ?? []
   const here = currentTimeline(plan)
@@ -84,6 +86,11 @@ export default function TimelineMap({
                           </div>
                         )
                       })}
+                      {canChoose && !c.chosenOptionId && onSomethingElse && (
+                        <button className="tmap-opt something-else-opt" disabled={busy != null} onClick={() => onSomethingElse(c)}>
+                          <span className="tmap-opt-title">Something else…</span>
+                        </button>
+                      )}
                     </div>
                   </article>
                 )

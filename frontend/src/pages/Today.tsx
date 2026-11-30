@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { Fragment, useEffect, useMemo, useState, type CSSProperties } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api } from '../lib/api'
+import { api, type Taken } from '../lib/api'
 import { useAuth } from '../lib/auth'
-import { addDays, fmtTime, isoDate, nowHM, prettyDate } from '../lib/dates'
+import { addDays, fmtTime, hmToMin, isoDate, minToHm, nowHM, prettyDate } from '../lib/dates'
 import { SourceTag, KindBadge, StorylineLegend, SwitchTag, TimelineBadge, calendarNote, optionColor } from '../components/Adventure'
 import TimelineMap from '../components/TimelineMap'
 import RevisePanel from '../components/RevisePanel'
@@ -10,8 +10,8 @@ import { currentTimeline, hasTimelines, pathChapters, timelineById } from '../li
 import StorylineLanes from '../components/StorylineLanes'
 import ViewToggle, { useDayView } from '../components/ViewToggle'
 import { SleepCard } from '../components/Sleep'
-import { PatienceCheckIn } from '../components/Patience'
-import { usePatience } from '../lib/patience'
+import { PatienceCheckIn, type CheckInResult, type CheckInTarget } from '../components/Patience'
+import { usePatience, withWithdrawal } from '../lib/patience'
 import type { Chapter, DayPlan } from '../types'
 
 const CAL_MSG: Record<string, string> = {
@@ -20,6 +20,19 @@ const CAL_MSG: Record<string, string> = {
   not_connected: 'Chosen. Link your Google Calendar in Settings to auto-schedule.',
   no_writable: 'Chosen. Your linked calendars are all view-only - let CYOA edit one in Settings to auto-schedule.',
   skipped: 'Chosen.',
+}
+
+/** Default times for a chapter added between `prev` and `next` (the + on the timeline). */
+function slotTimes(prev?: Chapter, next?: Chapter): { start: string; end: string } {
+  const LEN = 30
+  if (prev && next) {
+    const s = hmToMin(prev.end)
+    const gap = hmToMin(next.start) - s
+    return { start: prev.end, end: minToHm(s + (gap >= 5 ? Math.min(gap, 60) : LEN)) }
+  }
+  if (next) return { start: minToHm(hmToMin(next.start) - LEN), end: next.start }
+  if (prev) return { start: prev.end, end: minToHm(hmToMin(prev.end) + LEN) }
+  return { start: '09:00', end: '09:30' }
 }
 
 export default function Today() {
@@ -35,8 +48,9 @@ export default function Today() {
   const [expanded, setExpanded] = useState<string | null>(null)
   const [view, setView] = useDayView()
   const [showRevise, setShowRevise] = useState(false)
-  // A path waiting on its patience check-in: before you start it, or after it's done.
-  const [pending, setPending] = useState<{ chapter: Chapter; optionId: string; phase: 'before' | 'after' } | null>(null)
+  // A path waiting on its patience check-in: before you start it, or after it's done. It can
+  // also be "Something else" in a chapter, or a chapter of your own (the + between chapters).
+  const [pending, setPending] = useState<{ target: CheckInTarget; phase: 'before' | 'after' } | null>(null)
   const { patience, set: setPatience, refresh: refreshPatience } = usePatience()
   const toggleRevise = () => {
     const open = !showRevise
@@ -77,17 +91,20 @@ export default function Today() {
     return chapters.find((c) => c.start >= now && !c.chosenOptionId)?.id ?? null
   }, [plan, chapters, now, isToday, focusId])
 
+  // A path was taken: show the saved plan, and say where it went on the calendar.
+  const taken = (res: Pick<Taken, 'plan' | 'calendar'>, before: string | null | undefined) => {
+    setPlan(res.plan)
+    setExpanded(null)
+    const moved = res.plan.currentTimelineId && res.plan.currentTimelineId !== before ? timelineById(res.plan, res.plan.currentTimelineId) : null
+    const msg = CAL_MSG[res.calendar] ?? `Chosen. (Calendar: ${res.calendar})`
+    setToast(moved ? `${msg} Your day now follows “${moved.name}”.` : msg)
+    if (focusId) setParams({ date })
+  }
+
   const commitChoice = async (c: Chapter, optionId: string): Promise<boolean> => {
     setBusy(optionId)
     try {
-      const before = plan?.currentTimelineId
-      const res = await api.choose(date, c.id, optionId)
-      setPlan(res.plan)
-      setExpanded(null)
-      const moved = res.plan.currentTimelineId && res.plan.currentTimelineId !== before ? timelineById(res.plan, res.plan.currentTimelineId) : null
-      const msg = CAL_MSG[res.calendar] ?? `Chosen. (Calendar: ${res.calendar})`
-      setToast(moved ? `${msg} Your day now follows “${moved.name}”.` : msg)
-      if (focusId) setParams({ date })
+      taken(await api.choose(date, c.id, optionId), plan?.currentTimelineId)
       return true
     } catch (e) {
       setError((e as Error).message)
@@ -106,8 +123,17 @@ export default function Today() {
   // Every path gets a patience check-in. Starting one asks what it will cost or give
   // you; picking one after its time (or after missing it) asks what it did.
   const isOver = (c: Chapter) => isPastDay || (isToday && c.end <= now)
-  const choose = (c: Chapter, optionId: string) =>
-    setPending({ chapter: c, optionId, phase: isMissed(c) || isOver(c) ? 'after' : 'before' })
+  const phaseOf = (c: Chapter) => (isMissed(c) || isOver(c) ? 'after' : 'before')
+  const choose = (c: Chapter, optionId: string) => {
+    const option = c.options.find((o) => o.id === optionId)
+    if (option) setPending({ target: { kind: 'option', chapter: c, option }, phase: phaseOf(c) })
+  }
+  // "Something else": always there, whatever the plan offers.
+  const somethingElse = (c: Chapter) => setPending({ target: { kind: 'other', chapter: c }, phase: phaseOf(c) })
+  const addChapter = (prev?: Chapter, next?: Chapter) => {
+    const { start, end } = slotTimes(prev, next)
+    setPending({ target: { kind: 'new', start, end }, phase: isPastDay || (isToday && end <= now) ? 'after' : 'before' })
+  }
 
   const taskEntry = (c: Chapter) => patience?.entries.find((e) => e.id === `task_${date}_${c.id}`)
   // Started (or finished) tasks you haven't said how they went yet.
@@ -117,16 +143,53 @@ export default function Today() {
     return e ? !e.settled : Boolean(c.chosenAt && c.chosenAt >= patience.startedAt)
   }
   const toSettle = chapters.filter((c) => canSettle(c) && isOver(c))
-  const settle = (c: Chapter) => c.chosenOptionId && setPending({ chapter: c, optionId: c.chosenOptionId, phase: 'after' })
+  const settle = (c: Chapter) => {
+    const option = c.options.find((o) => o.id === c.chosenOptionId)
+    if (option) setPending({ target: { kind: 'option', chapter: c, option }, phase: 'after' })
+  }
 
-  const checkIn = async (amount: number, minutes: number | null) => {
+  const checkIn = async (r: CheckInResult) => {
     if (!pending) return
-    const { chapter, optionId, phase } = pending
-    const alreadyChosen = chapter.chosenOptionId === optionId
-    if (!alreadyChosen && !(await commitChoice(chapter, optionId))) return setPending(null)
-    setPatience(await api.patienceTask({ date, chapterId: chapter.id, optionId, phase, amount, minutes }))
+    const { target, phase } = pending
+    let at: { chapterId: string; optionId: string }
+    let alreadyChosen = false
+    if (target.kind === 'option') {
+      at = { chapterId: target.chapter.id, optionId: target.option.id }
+      alreadyChosen = target.chapter.chosenOptionId === target.option.id
+      if (!alreadyChosen && !(await commitChoice(target.chapter, target.option.id))) return setPending(null)
+    } else {
+      // Something else / a new chapter: the path is made as it's taken. Errors show in the check-in.
+      setBusy('other')
+      try {
+        const res =
+          target.kind === 'other'
+            ? await api.somethingElse(date, target.chapter.id, r.title)
+            : await api.addChapter(date, { start: r.start, end: r.end, title: r.title, timelineId: here?.id ?? null })
+        taken(res, plan?.currentTimelineId)
+        at = { chapterId: res.chapterId, optionId: res.optionId }
+      } finally {
+        setBusy(null)
+      }
+    }
+    setPatience(await api.patienceTask({ date, ...at, phase, amount: r.amount, minutes: r.minutes, withdrawal: r.withdrawal }))
     setPending(null)
-    if (alreadyChosen) setToast(`Checked in: ${amount >= 0 ? 'gave you' : 'cost you'} ${Math.abs(amount)} patience.`)
+    if (alreadyChosen) {
+      const got = withWithdrawal(r.amount, r.withdrawal)
+      setToast(`Checked in: ${got >= 0 ? 'gave you' : 'cost you'} ${Math.abs(got)} patience.`)
+    }
+  }
+
+  // The + that shows above and below each chapter when you hover near it.
+  const insertSlot = (prev?: Chapter, next?: Chapter) => {
+    const { start } = slotTimes(prev, next)
+    return (
+      <li className="tl-insert">
+        <button className="tl-add" onClick={() => addChapter(prev, next)} disabled={busy !== null} aria-label={`Add a chapter at ${fmtTime(start)}`}>
+          +
+        </button>
+        <span className="tl-add-hint">Add a chapter · {fmtTime(start)}</span>
+      </li>
+    )
   }
 
   const setMissed = async (c: Chapter, missed: boolean) => {
@@ -278,16 +341,16 @@ export default function Today() {
           </div>
           {view === 'storylines' ? (
             branching ? (
-              <TimelineMap plan={plan} busy={busy} onChoose={choose} />
+              <TimelineMap plan={plan} busy={busy} onChoose={choose} onSomethingElse={somethingElse} />
             ) : (
-              <StorylineLanes plan={plan} activeId={activeId} busy={busy} onChoose={choose} />
+              <StorylineLanes plan={plan} activeId={activeId} busy={busy} onChoose={choose} onSomethingElse={somethingElse} />
             )
           ) : (
             <>
           <StorylineLegend storylines={plan.storylines} />
 
           <ol className="timeline">
-            {chapters.map((c) => {
+            {chapters.map((c, i) => {
               const chosen = c.options.find((o) => o.id === c.chosenOptionId)
               const otherTimeline = branching && c.timelineId !== here?.id ? timelineById(plan, c.timelineId) : null
               const isActive = c.id === activeId
@@ -295,8 +358,9 @@ export default function Today() {
               const missed = isMissed(c)
               const isOpen = isActive || expanded === c.id
               return (
+                <Fragment key={c.id}>
+                {insertSlot(chapters[i - 1], c)}
                 <li
-                  key={c.id}
                   className={`tl-item${isActive ? ' active' : ''}${isPast ? ' past' : ''}${chosen ? ' done' : ''}${missed && !isOpen ? ' missed' : ''}`}
                   style={chosen ? ({ '--c': optionColor(chosen, plan.storylines) } as CSSProperties) : undefined}
                 >
@@ -392,13 +456,24 @@ export default function Today() {
                               </span>
                             </button>
                           ))}
+                          <button className="path something-else" onClick={() => somethingElse(c)} disabled={busy !== null}>
+                            <span className="kind-badge">Something else</span>
+                            <span className="path-title">Something else</span>
+                            <span className="path-detail">Not on the plan? Do your own thing - say what, if you like.</span>
+                            <span className="path-foot">
+                              <span />
+                              <span className="go">{busy === 'other' ? 'Scheduling…' : 'Choose →'}</span>
+                            </span>
+                          </button>
                         </div>
                       </>
                     )}
                   </div>
                 </li>
+                </Fragment>
               )
             })}
+            {insertSlot(chapters.at(-1))}
           </ol>
             </>
           )}
@@ -414,19 +489,22 @@ export default function Today() {
       )}
 
       {pending && (() => {
-        const option = pending.chapter.options.find((o) => o.id === pending.optionId)
-        return option ? (
+        const { target, phase } = pending
+        // The after check-in starts from what you said before (and how much withdrawal you were in).
+        const entry = target.kind === 'option' ? taskEntry(target.chapter) : undefined
+        const same = target.kind === 'option' && entry?.optionId === target.option.id
+        return (
           <PatienceCheckIn
-            key={`${pending.chapter.id}-${pending.optionId}-${pending.phase}`}
-            phase={pending.phase}
+            key={`${target.kind}-${target.kind === 'new' ? target.start : target.chapter.id}-${phase}`}
+            phase={phase}
             date={date}
-            chapter={pending.chapter}
-            option={option}
-            expected={taskEntry(pending.chapter)?.expected}
+            target={target}
+            expected={same ? entry?.expected : null}
+            withdrawal={same ? entry?.withdrawal : null}
             onCancel={() => setPending(null)}
             onConfirm={checkIn}
           />
-        ) : null
+        )
       })()}
 
       {toast && <div className="toast">{toast}</div>}

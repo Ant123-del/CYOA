@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from .. import patience
 from ..auth import CurrentUser, current_user, get_user_settings
 from ..firebase import user_ref
-from ..models import PatienceLogIn, PatienceSuggestion, PatienceSummary, PatienceTaskIn, TagPatience
+from ..models import Chapter, Option, PatienceLogIn, PatienceSuggestion, PatienceSummary, PatienceTaskIn, TagPatience
 from .days import _find, load_day
 
 router = APIRouter(prefix="/api/patience", tags=["patience"])
@@ -37,9 +37,24 @@ def _task(uid: str, date: str, chapter_id: str, option_id: str):
 
 
 @router.get("/suggest", response_model=PatienceSuggestion)
-def suggest(date: str, chapterId: str, optionId: str, minutes: int | None = None, user: CurrentUser = Depends(current_user)):
+def suggest(
+    date: str,
+    chapterId: str = "",
+    optionId: str = "",
+    title: str = "",
+    minutes: int | None = None,
+    user: CurrentUser = Depends(current_user),
+):
+    """The default for a check-in. Without an optionId it's for "Something else" (in
+    chapterId, or in a new chapter when that's empty too), which doesn't exist yet."""
     settings = get_user_settings(user)
-    _, ch, opt = _task(user.uid, date, chapterId, optionId)
+    if optionId:
+        _, ch, opt = _task(user.uid, date, chapterId, optionId)
+    else:
+        plan = load_day(user.uid, date)
+        ch = next((c for c in plan.chapters if c.id == chapterId), None) if plan and chapterId else None
+        ch = ch or Chapter(id="", start="00:00", end="00:30", title="Something else")
+        opt = Option(id="", kind="other", title=title.strip()[:120] or "Something else")
     return patience.suggest(user.uid, settings, ch, opt, minutes)
 
 
@@ -48,14 +63,14 @@ def record_task(body: PatienceTaskIn, user: CurrentUser = Depends(current_user))
     """The check-in before a task (expected) or after it (actual)."""
     settings = get_user_settings(user)
     plan, ch, opt = _task(user.uid, body.date, body.chapterId, body.optionId)
-    patience.record_task(user.uid, settings, plan, ch, opt, body.phase, body.amount, body.minutes)
+    patience.record_task(user.uid, settings, plan, ch, opt, body.phase, body.amount, body.minutes, body.withdrawal)
     return patience.summary(user.uid, settings)
 
 
 @router.post("/log", response_model=PatienceSummary)
 def log(body: PatienceLogIn, user: CurrentUser = Depends(current_user)):
     settings = get_user_settings(user)
-    patience.log_entry(user.uid, settings, body.label.strip(), body.amount, body.tags, body.minutes)
+    patience.log_entry(user.uid, settings, body.label.strip(), body.amount, body.tags, body.minutes, body.withdrawal)
     return patience.summary(user.uid, settings)
 
 

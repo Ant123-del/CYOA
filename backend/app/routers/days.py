@@ -9,8 +9,9 @@ from googleapiclient.errors import HttpError
 from .. import google_calendar as gcal
 from ..auth import CurrentUser, current_user, get_user_settings
 from ..firebase import user_ref
-from ..models import Chapter, ChooseIn, DayPlan, MissedIn, Option
+from ..models import Chapter, ChooseIn, DayPlan, MissedIn, NewChapterIn, Option, SomethingElseIn
 from ..notifications import clear_reminder, rebuild_reminders
+from ..path import current_timeline
 from ..patience import remove_task
 from ..timeutil import local_dt, minutes_between, new_id, now_iso, tz
 
@@ -128,24 +129,80 @@ def _find(plan: DayPlan, chapter_id: str) -> Chapter:
 def choose(day: str, chapter_id: str, body: ChooseIn, user: CurrentUser = Depends(current_user)):
     """Pick a path for a chapter and put it on the user's Google Calendar."""
     settings = get_user_settings(user)
-    plan = load_day(user.uid, day)
-    if not plan:
-        raise HTTPException(404, "No plan for this day")
+    plan = _load(user.uid, day)
     ch = _find(plan, chapter_id)
     opt = next((o for o in ch.options if o.id == body.optionId), None)
     if not opt:
         raise HTTPException(404, "Option not found")
+    return _take(user.uid, settings, day, plan, ch, opt, body.addToCalendar)
 
+
+def _load(uid: str, day: str) -> DayPlan:
+    plan = load_day(uid, day)
+    if not plan:
+        raise HTTPException(404, "No plan for this day")
+    return plan
+
+
+def _something_else(title: str, minutes: int) -> Option:
+    title = title.strip()
+    return Option(
+        id=new_id(),
+        kind="other",
+        title=title or "Something else",
+        detail="Your own path." if title else "Something that wasn't on the plan.",
+        durationMinutes=minutes,
+    )
+
+
+@router.post("/{day}/chapters/{chapter_id}/other")
+def choose_something_else(day: str, chapter_id: str, body: SomethingElseIn, user: CurrentUser = Depends(current_user)):
+    """Take "Something else" in a chapter. It's added as its own path (replacing any earlier
+    "Something else" here) and chosen."""
+    settings = get_user_settings(user)
+    plan = _load(user.uid, day)
+    ch = _find(plan, chapter_id)
+    opt = _something_else(body.title, minutes_between(ch.start, ch.end))
+    ch.options = [o for o in ch.options if o.kind != "other"] + [opt]
+    return {**_take(user.uid, settings, day, plan, ch, opt, body.addToCalendar), "chapterId": ch.id, "optionId": opt.id}
+
+
+@router.post("/{day}/chapters")
+def add_chapter(day: str, body: NewChapterIn, user: CurrentUser = Depends(current_user)):
+    """A chapter of your own between two others (the + on the timeline). It only has
+    "Something else", and it's taken right away."""
+    if body.end <= body.start:
+        raise HTTPException(400, "The chapter has to end after it starts.")
+    settings = get_user_settings(user)
+    plan = _load(user.uid, day)
+    valid = {t.id for t in plan.timelines}
+    opt = _something_else(body.title, minutes_between(body.start, body.end))
+    ch = Chapter(
+        id=new_id(),
+        start=body.start,
+        end=body.end,
+        title=opt.title,
+        source="custom",
+        options=[opt],
+        timelineId=(body.timelineId if body.timelineId in valid else current_timeline(plan)) if valid else None,
+    )
+    plan.chapters.append(ch)
+    return {**_take(user.uid, settings, day, plan, ch, opt, body.addToCalendar), "chapterId": ch.id, "optionId": opt.id}
+
+
+def _take(uid: str, settings, day: str, plan: DayPlan, ch: Chapter, opt: Option, add_to_calendar: bool) -> dict:
+    """Choose `opt` in `ch`: replace any event made for an earlier choice, put this one on
+    the calendar, and move the day onto the option's timeline. Saves the plan."""
     calendar_status = "skipped"
     # Changing your mind: remove the event we created for the previous choice.
     if ch.scheduledEventId:
         try:
-            gcal.delete_event(user.uid, ch.scheduledEventId, ch.scheduledCalendarId)
+            gcal.delete_event(uid, ch.scheduledEventId, ch.scheduledCalendarId)
         except Exception:
             log.exception("Could not delete previous event")
         ch.scheduledEventId = ch.scheduledCalendarId = None
 
-    wants_event = body.addToCalendar and not (ch.source == "calendar" and opt.kind == "yes")
+    wants_event = add_to_calendar and not (ch.source == "calendar" and opt.kind == "yes")
     if ch.source == "calendar" and opt.kind == "yes":
         calendar_status = "existing"  # it's already on the calendar
     if wants_event:
@@ -165,7 +222,7 @@ def choose(day: str, chapter_id: str, body: ChooseIn, user: CurrentUser = Depend
         try:
             # Paths for a calendar event go back to that event's calendar; others to the default.
             ch.scheduledEventId, ch.scheduledCalendarId = gcal.create_event(
-                user.uid,
+                uid,
                 f"🧭 {opt.title}",
                 description,
                 start,
@@ -191,8 +248,8 @@ def choose(day: str, chapter_id: str, body: ChooseIn, user: CurrentUser = Depend
         nxt = opt.nextTimelineId if opt.nextTimelineId in valid else ch.timelineId
         if nxt in valid:
             plan.currentTimelineId = nxt
-    save_day(user.uid, plan, settings)
-    clear_reminder(user.uid, day, ch.id)
+    save_day(uid, plan, settings)
+    clear_reminder(uid, day, ch.id)
     return {"plan": plan, "calendar": calendar_status}
 
 

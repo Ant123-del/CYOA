@@ -14,11 +14,13 @@ export default function StorylineLanes({
   activeId,
   busy,
   onChoose,
+  onSomethingElse,
 }: {
   plan: DayPlan
   activeId?: string | null
   busy?: string | null
   onChoose?: (chapter: Chapter, optionId: string) => void
+  onSomethingElse?: (chapter: Chapter) => void
 }) {
   const storylines = plan.storylines
   if (!storylines.length) {
@@ -73,6 +75,11 @@ export default function StorylineLanes({
                 <span className="lane-chapter-title">{c.title}</span>
                 <SourceTag chapter={c} />
                 {shared.length > 0 && <div className="lane-shared">{shared.map((o) => cell(c, o))}</div>}
+                {onSomethingElse && !c.chosenOptionId && (
+                  <button className="lane-option something-else-opt" onClick={() => onSomethingElse(c)} disabled={busy != null}>
+                    <span className="lane-title">Something else…</span>
+                  </button>
+                )}
               </div>
               {storylines.map((s) => {
                 const opts = c.options.filter((o) => o.storylineId === s.id)

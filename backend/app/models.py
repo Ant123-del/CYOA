@@ -6,7 +6,8 @@ from pydantic import BaseModel, Field
 
 GoalStatus = Literal["backlog", "todo", "doing", "done"]
 Priority = Literal["high", "medium", "low"]
-OptionKind = Literal["yes", "yes_and", "no", "no_and", "route"]
+# "other" = "Something else": the person's own path, added when they take it.
+OptionKind = Literal["yes", "yes_and", "no", "no_and", "route", "other"]
 ChapterSource = Literal["calendar", "goal", "custom", "meal", "break"]
 
 
@@ -138,6 +139,26 @@ class MissedIn(BaseModel):
 
 class ChooseIn(BaseModel):
     optionId: str
+    addToCalendar: bool = True
+
+
+HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class SomethingElseIn(BaseModel):
+    """Take "Something else" in a chapter: what it is is optional."""
+
+    title: str = Field(default="", max_length=120)
+    addToCalendar: bool = True
+
+
+class NewChapterIn(BaseModel):
+    """A chapter of your own between two others (the + on the timeline), taken right away."""
+
+    start: str = Field(pattern=HHMM)
+    end: str = Field(pattern=HHMM)
+    title: str = Field(default="", max_length=120)
+    timelineId: str | None = None  # None = the timeline you're on
     addToCalendar: bool = True
 
 
@@ -362,8 +383,10 @@ class PatienceEntry(BaseModel):
     chapterId: str | None = None
     optionId: str | None = None
     minutes: int | None = None
-    expected: float | None = None  # tasks: the before check-in
-    actual: float | None = None  # tasks: the after check-in
+    expected: float | None = None  # tasks: the before check-in (what you said, before withdrawals)
+    actual: float | None = None  # tasks: the after check-in (what you said, before withdrawals)
+    estimate: float | None = None  # what you said this one was; `amount` is it after withdrawals
+    withdrawal: float | None = None  # -1..1: which side of the peak you were on, and how far
     settled: bool = True  # tasks stay unsettled until the after check-in
     count: int | None = None  # "open": times the app was checked that day
 
@@ -383,8 +406,9 @@ class PatienceTaskIn(BaseModel):
     chapterId: str
     optionId: str
     phase: Literal["before", "after"]
-    amount: float = Field(ge=-100, le=100)
+    amount: float = Field(ge=-100, le=100)  # your estimate; withdrawals are applied to it
     minutes: int | None = Field(default=None, ge=0, le=1440)
+    withdrawal: float | None = Field(default=None, ge=-1, le=1)  # 0 = at the peak, ±1 = deep in it
 
 
 class PatienceLogIn(BaseModel):
@@ -392,6 +416,7 @@ class PatienceLogIn(BaseModel):
     amount: float = Field(ge=-100, le=100)
     tags: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(default_factory=list, max_length=10)
     minutes: int | None = Field(default=None, ge=0, le=1440)
+    withdrawal: float | None = Field(default=None, ge=-1, le=1)
 
 
 class PatienceSuggestion(BaseModel):

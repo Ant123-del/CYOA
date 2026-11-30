@@ -620,6 +620,7 @@ function ChapterEditor({
                   <option value="no">No</option>
                   <option value="no_and">No, and…</option>
                   <option value="route">Route</option>
+                  <option value="other">Something else</option>
                 </select>
                 <select
                   value={o.storylineId ?? ''}

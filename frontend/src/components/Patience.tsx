@@ -1,7 +1,18 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../lib/api'
-import { curveText, fmtPoints, parabola, usePatience } from '../lib/patience'
+import { hmToMin, isoDate } from '../lib/dates'
+import {
+  WITHDRAWAL_PEAK,
+  curveText,
+  fmtFactor,
+  fmtPoints,
+  parabola,
+  usePatience,
+  withWithdrawal,
+  withdrawalFactor,
+  withdrawalWord,
+} from '../lib/patience'
 import type { Chapter, Option, PatienceEntry, PatienceSuggestion, PatienceSummary, TagPatience } from '../types'
 
 const SOURCE_ICON: Record<PatienceEntry['source'], string> = {
@@ -67,44 +78,143 @@ function Points({ value, onChange }: { value: number; onChange: (n: number) => v
 }
 
 /**
+ * The withdrawal slider: a slide potentiometer under the patience parabola. The middle is
+ * the peak (you feel fine); either way from it is withdrawal - not enough yet on the left,
+ * past it and wearing off on the right.
+ */
+export function WithdrawalDial({ value, onChange }: { value: number; onChange: (w: number) => void }) {
+  const x = 100 + 90 * value
+  const y = 12 + 48 * value * value
+  const fine = Math.abs(value) <= WITHDRAWAL_PEAK
+  const heat = Math.round(Math.min(1, Math.abs(value)) * 100)
+  const gain = withdrawalFactor(1, value)
+  const cost = withdrawalFactor(-1, value)
+  return (
+    <div className={`withdrawal${fine ? ' fine' : ''}`} style={{ '--heat': `${heat}%` } as CSSProperties}>
+      <div className="withdrawal-top">
+        <span className="withdrawal-q">How much withdrawal are you feeling?</span>
+        <span className="withdrawal-word">{withdrawalWord(value)}</span>
+      </div>
+      <svg viewBox="0 0 200 66" className="withdrawal-curve" aria-hidden>
+        <rect x={100 - 90 * WITHDRAWAL_PEAK} y={4} width={180 * WITHDRAWAL_PEAK} height={60} rx={4} className="withdrawal-zone" />
+        <path d="M10 60 Q100 -36 190 60" className="withdrawal-arc" />
+        <line x1={x} y1={y} x2={x} y2={64} className="withdrawal-drop" />
+        <circle cx={x} cy={y} r={6} className="withdrawal-dot" />
+      </svg>
+      <input
+        type="range"
+        className="withdrawal-pot"
+        min={-1}
+        max={1}
+        step={0.01}
+        value={value}
+        // A detent at the middle, like a centre-click pot.
+        onChange={(e) => {
+          const v = Number(e.target.value)
+          onChange(Math.abs(v) < 0.04 ? 0 : v)
+        }}
+        aria-label="Withdrawal: middle is feeling fine, either side is withdrawal"
+        aria-valuetext={withdrawalWord(value)}
+      />
+      <div className="withdrawal-scale">
+        <span>Not enough</span>
+        <button type="button" className="linkish" onClick={() => onChange(0)}>
+          Feeling fine
+        </button>
+        <span>Too much</span>
+      </div>
+      <p className="muted small withdrawal-effect">
+        Gains <b className="emission">{fmtFactor(gain)}</b> · costs <b className="absorption">{fmtFactor(cost)}</b>
+        {fine ? ' - at the peak, patience goes further.' : ' - the deeper the withdrawal, the less you get and the more it takes.'}
+      </p>
+    </div>
+  )
+}
+
+/** What a check-in is for: a path in a chapter, "Something else" in one, or a new chapter. */
+export type CheckInTarget =
+  | { kind: 'option'; chapter: Chapter; option: Option }
+  | { kind: 'other'; chapter: Chapter }
+  | { kind: 'new'; start: string; end: string }
+
+export interface CheckInResult {
+  amount: number // your estimate (the server applies the withdrawals)
+  minutes: number | null
+  withdrawal: number
+  title: string // "Something else" / a new chapter: what it is ('' if you didn't say)
+  start: string // a new chapter's times
+  end: string
+}
+
+/**
  * The check-in before a task ("how much patience will this cost / give you?") or after
- * it ("how much did it?"). The default is the average of your past scores.
+ * it ("how much did it?"), with how much withdrawal you're in. The default is the average
+ * of your past scores.
  */
 export function PatienceCheckIn({
   phase,
   date,
-  chapter,
-  option,
+  target,
   expected,
+  withdrawal: initialWithdrawal,
   onConfirm,
   onCancel,
 }: {
   phase: 'before' | 'after'
   date: string
-  chapter: Chapter
-  option: Option
+  target: CheckInTarget
   expected?: number | null
-  onConfirm: (amount: number, minutes: number | null) => Promise<void> | void
+  withdrawal?: number | null
+  onConfirm: (r: CheckInResult) => Promise<void> | void
   onCancel: () => void
 }) {
   const { patience } = usePatience()
+  const custom = target.kind !== 'option'
   const [s, setS] = useState<PatienceSuggestion | null>(null)
   const [amount, setAmount] = useState(0)
   const [minutes, setMinutes] = useState<number | null>(null)
   const [touched, setTouched] = useState(false)
+  const touchedRef = useRef(false) // read by the default's fetch without re-running it
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [title, setTitle] = useState('')
+  const [askedTitle, setAskedTitle] = useState('') // the title the default was worked out for
+  const [start, setStart] = useState(target.kind === 'new' ? target.start : '')
+  const [end, setEnd] = useState(target.kind === 'new' ? target.end : '')
+  // Withdrawal carries over from your last check-in today, since it doesn't change by the task.
+  const [withdrawal, setWithdrawal] = useState(() => {
+    if (initialWithdrawal != null) return initialWithdrawal
+    const today = isoDate()
+    return patience?.entries.find((e) => e.date === today && e.withdrawal != null)?.withdrawal ?? 0
+  })
 
+  const span = target.kind === 'new' && start && end ? hmToMin(end) - hmToMin(start) : null
+  const badTimes = target.kind === 'new' && (span == null || span <= 0)
+
+  // What it is changes the default (your history for it), so ask again once they pause typing.
   useEffect(() => {
+    const t = setTimeout(() => setAskedTitle(title.trim()), 500)
+    return () => clearTimeout(t)
+  }, [title])
+
+  const chapterId = target.kind === 'new' ? '' : target.chapter.id
+  const optionId = target.kind === 'option' ? target.option.id : ''
+  const newMinutes = target.kind === 'new' && span != null && span > 0 ? span : null
+  useEffect(() => {
+    let live = true
     api
-      .patienceSuggest(date, chapter.id, option.id)
+      .patienceSuggest(date, { chapterId, optionId, title: askedTitle, minutes: newMinutes })
       .then((r) => {
+        if (!live) return
         setS(r)
-        setAmount(r.amount)
-        setMinutes(r.minutes)
+        if (!touchedRef.current) setAmount(r.amount)
+        setMinutes((m) => (newMinutes != null ? newMinutes : (m ?? r.minutes)))
       })
-      .catch((e) => setError(e.message))
-  }, [date, chapter.id, option.id])
+      .catch((e) => live && setError(e.message))
+    return () => {
+      live = false
+    }
+  }, [date, chapterId, optionId, askedTitle, newMinutes])
 
   // For wants & needs the default follows the parabola as you change the time.
   const changeMinutes = (m: number | null) => {
@@ -112,36 +222,68 @@ export function PatienceCheckIn({
     if (s?.profile && !touched) setAmount(parabola(s.profile, m))
   }
 
+  const adjusted = withWithdrawal(amount, withdrawal)
   const balance = patience?.balance ?? 0
-  const after = Math.round((balance + amount) * 10) / 10
-  const debt = phase === 'before' && amount < 0 && after < 0
+  const after = Math.round((balance + adjusted) * 10) / 10
+  const debt = phase === 'before' && adjusted < 0 && after < 0
 
   const confirm = async () => {
     setBusy(true)
     setError(null)
     try {
-      await onConfirm(amount, minutes)
+      await onConfirm({ amount, minutes, withdrawal, title: title.trim(), start, end })
     } catch (e) {
       setError((e as Error).message)
       setBusy(false)
     }
   }
 
+  const name =
+    target.kind === 'option' ? target.option.title : title.trim() || (target.kind === 'new' ? 'A chapter of your own' : 'Something else')
   return (
     <div className="modal-backdrop" onClick={onCancel}>
       <div className="modal patience-checkin" onClick={(e) => e.stopPropagation()}>
         <div className="checkin-head">
           <span className="muted small">
-            {phase === 'before' ? 'Before you start' : 'How did it go'}: {option.title}
+            {phase === 'before' ? 'Before you start' : 'How did it go'}: {name}
+            {target.kind === 'other' && <> · in “{target.chapter.title}”</>}
           </span>
           {patience && <Balance amount={patience.balance} interest={patience.interestPerHour} />}
         </div>
+        {custom && (
+          <label>
+            <span>
+              {target.kind === 'new' ? 'What are you going to do?' : 'Something else - what is it?'} <span className="muted small">(optional)</span>
+            </span>
+            <input
+              autoFocus
+              placeholder={phase === 'before' ? 'e.g. Call a friend, go for a walk' : 'What did you do instead?'}
+              value={title}
+              maxLength={120}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </label>
+        )}
+        {target.kind === 'new' && (
+          <div className="new-chapter-times">
+            <label>
+              From
+              <input type="time" value={start} onChange={(e) => setStart(e.target.value)} />
+            </label>
+            <label>
+              To
+              <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} />
+            </label>
+            {badTimes && <span className="absorption small">It has to end after it starts.</span>}
+          </div>
+        )}
+        <WithdrawalDial value={withdrawal} onChange={setWithdrawal} />
         <h2>{phase === 'before' ? 'How much patience will this cost or give you?' : 'How much patience did it cost or give you?'}</h2>
         {error && <div className="banner error">{error}</div>}
         {!s && !error && <p className="muted">Working out your default…</p>}
         {s && (
           <>
-            {s.profile && (
+            {s.profile && target.kind !== 'new' && (
               <label className="minutes-field">
                 {phase === 'before' ? 'For how long?' : 'How long did it take?'}
                 <span className="minutes-input">
@@ -160,9 +302,17 @@ export function PatienceCheckIn({
               value={amount}
               onChange={(n) => {
                 setTouched(true)
+                touchedRef.current = true
                 setAmount(n)
               }}
             />
+            <div className={`withdrawn ${adjusted >= 0 ? 'emission' : 'absorption'}`}>
+              <span className="muted small">With your withdrawals</span>
+              <strong>{adjusted >= 0 ? `Gives you ${adjusted}` : `Costs you ${-adjusted}`}</strong>
+              <span className="muted small">
+                {fmtPoints(amount)} {fmtFactor(withdrawalFactor(amount, withdrawal))}
+              </span>
+            </div>
             <p className="muted small">
               {BASIS[s.basis](s)}
               {phase === 'after' && expected != null && <> You expected {fmtPoints(expected)}.</>}
@@ -180,7 +330,7 @@ export function PatienceCheckIn({
             Cancel
           </button>
           <span className="spacer" />
-          <button className={`btn ${debt ? 'danger' : 'primary'}`} onClick={confirm} disabled={!s || busy}>
+          <button className={`btn ${debt ? 'danger' : 'primary'}`} onClick={confirm} disabled={!s || busy || badTimes}>
             {busy ? 'Saving…' : debt ? 'Take it on anyway' : phase === 'before' ? 'Start →' : 'Save'}
           </button>
         </div>
@@ -298,6 +448,12 @@ export function PatienceAccount() {
                     {e.label}
                     {e.source === 'task' && !e.settled && <span className="tag subtle">expected</span>}
                     {e.minutes != null && e.source !== 'sleep' && <span className="muted small"> · {e.minutes} min</span>}
+                    {e.withdrawal != null && e.estimate != null && (
+                      <span className="muted small" title="What you said, and how much withdrawal you were in">
+                        {' '}
+                        · you said {fmtPoints(e.estimate)}, {withdrawalWord(e.withdrawal).toLowerCase()}
+                      </span>
+                    )}
                   </span>
                   <span className={`ledger-amount ${e.kind}`}>{fmtPoints(e.amount)}</span>
                   {(e.source === 'log' || e.source === 'task') && (
